@@ -1,6 +1,7 @@
 package batch_mail
 
 import (
+	"billionmail-core/internal/model/entity"
 	"billionmail-core/internal/service/contact"
 	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
@@ -84,17 +85,19 @@ func (c *ControllerV1) ApiMailBatchSend(ctx context.Context, req *v1.ApiMailBatc
 	batchData := make([]g.Map, 0, len(validRecipients))
 	now := int(time.Now().Unix())
 	for _, recipient := range validRecipients {
-
+		var recipientContact entity.Contact
 		if apiTemplate.GroupId > 0 {
 			// Add to the specified existing group
-			_, err = contact.AddContactToGroup(ctx, recipient, apiTemplate.GroupId)
+			var found *entity.Contact
+			found, err = contact.AddContactToGroup(ctx, recipient, apiTemplate.GroupId)
 			if err != nil {
 				g.Log().Warningf(ctx, "Failed to add contact %s to group %d: %v", recipient, apiTemplate.GroupId, err)
 				continue
 			}
+			recipientContact = *found
 		} else {
 			// Use the old logic to create an API-specific group
-			_, err = ensureContactAndGroup(ctx, recipient, apiTemplate.Id)
+			recipientContact, err = ensureContactAndGroup(ctx, recipient, apiTemplate.Id)
 			if err != nil {
 				g.Log().Warningf(ctx, "Failed to ensure contact and group for %s with API ID %d: %v", recipient, apiTemplate.Id, err)
 				continue
@@ -110,6 +113,7 @@ func (c *ControllerV1) ApiMailBatchSend(ctx context.Context, req *v1.ApiMailBatc
 		messageId = strings.Trim(messageId, "<>")
 		batchData = append(batchData, g.Map{
 			"api_id":        apiTemplate.Id,
+			"group_id":      recipientContact.GroupId,
 			"recipient":     recipient,
 			"message_id":    messageId,
 			"addresser":     addresser,

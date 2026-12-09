@@ -7,8 +7,6 @@ import (
 	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -63,18 +61,21 @@ func (c *ControllerV1) ApiMailSend(ctx context.Context, req *v1.ApiMailSendReq) 
 	}
 
 	// 4. process contact and group
+	var recipientContact entity.Contact
 	if apiTemplate.GroupId > 0 {
 		// Add to the specified existing group
-		_, err = contact.AddContactToGroup(ctx, req.Recipient, apiTemplate.GroupId)
+		var found *entity.Contact
+		found, err = contact.AddContactToGroup(ctx, req.Recipient, apiTemplate.GroupId)
 		if err != nil {
 			g.Log().Warningf(ctx, "Failed to add contact %s to group %d: %v", req.Recipient, apiTemplate.GroupId, err)
 			res.Code = 1003
 			res.SetError(gerror.New(public.LangCtx(ctx, "Failed to process recipient: {}", err.Error())))
 			return res, nil
 		}
+		recipientContact = *found
 	} else {
 		// Use the old logic to create an API-specific group
-		_, err = ensureContactAndGroup(ctx, req.Recipient, apiTemplate.Id)
+		recipientContact, err = ensureContactAndGroup(ctx, req.Recipient, apiTemplate.Id)
 		if err != nil {
 			g.Log().Warningf(ctx, "Failed to ensure contact and group for %s with API ID %d: %v", req.Recipient, apiTemplate.Id, err)
 			res.Code = 1003
@@ -89,7 +90,7 @@ func (c *ControllerV1) ApiMailSend(ctx context.Context, req *v1.ApiMailSendReq) 
 	}
 
 	// 6. Join the sender queue
-	err = recordApiMailLog(ctx, apiTemplate, req.Recipient, req.Addresser, req.Attribs)
+	err = recordApiMailLog(ctx, apiTemplate, req.Recipient, req.Addresser, req.Attribs, recipientContact.GroupId)
 	if err != nil {
 		res.Code = 1005
 		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to record email log: {}", err.Error())))
@@ -101,7 +102,10 @@ func (c *ControllerV1) ApiMailSend(ctx context.Context, req *v1.ApiMailSendReq) 
 }
 
 // 记录到日志表，状态为待发送
-func recordApiMailLog(ctx context.Context, apiTemplate *entity.ApiTemplates, recipient, addresser string, attribs map[string]string) error {
+func recordApiMailLog(ctx context.Context, apiTemplate *entity.ApiTemplates, recipient, addresser string, attribs map[string]string, groupId int) error {
+	if groupId <= 0 {
+		return gerror.New("Recipient group is required")
+	}
 	// 生成消息ID
 
 	sender, err := mail_service.NewEmailSenderWithLocal(addresser)
@@ -117,6 +121,7 @@ func recordApiMailLog(ctx context.Context, apiTemplate *entity.ApiTemplates, rec
 	now := int(time.Now().Unix())
 	_, err = g.DB().Model("api_mail_logs").Insert(g.Map{
 		"api_id":        apiTemplate.Id,
+		"group_id":      groupId,
 		"recipient":     recipient,
 		"message_id":    messageId, // 发送时需要加<>
 		"addresser":     addresser,
@@ -176,70 +181,30 @@ func getEmailTemplateById(ctx context.Context, templateId int) (*entity.EmailTem
 
 // ensure contact and group exists
 func ensureContactAndGroup(ctx context.Context, email string, apiId int) (entity.Contact, error) {
-	var contact entity.Contact
+	var empty entity.Contact
+	if apiId <= 0 {
+		return empty, fmt.Errorf("invalid API identifier")
+	}
+	name := fmt.Sprintf("api_group_%d", apiId)
 	now := int(time.Now().Unix())
-
-	apiGroupName := fmt.Sprintf("api_group_%d", apiId)
+	_, err := g.DB().Exec(ctx, `INSERT INTO bm_contact_groups(name, description, create_time, update_time)
+		VALUES (?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`, name,
+		fmt.Sprintf(public.LangCtx(ctx, "API %d automatically created contact group"), apiId), now, now)
+	if err != nil {
+		return empty, err
+	}
 	var group entity.ContactGroup
-	err := g.DB().Model("bm_contact_groups").Where("name", apiGroupName).Scan(&group)
+	if err := g.DB().Model("bm_contact_groups").Ctx(ctx).Where("name", name).Scan(&group); err != nil {
+		return empty, err
+	}
+	if group.Id <= 0 {
+		return empty, fmt.Errorf("recipient group not found")
+	}
+	found, err := contact.AddContactToGroup(ctx, email, group.Id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			group = entity.ContactGroup{}
-		} else {
-			return contact, fmt.Errorf("failed to query group: %w", err)
-		}
+		return empty, err
 	}
-	if group.Id == 0 {
-		groupResult, err := g.DB().Model("bm_contact_groups").Insert(g.Map{
-			"name":        apiGroupName,
-			"description": fmt.Sprintf(public.LangCtx(ctx, "API %d automatically created contact group"), apiId),
-			"create_time": now,
-			"update_time": now,
-		})
-		if err != nil {
-			return contact, err
-		}
-		groupId, _ := groupResult.LastInsertId()
-		group.Id = int(groupId)
-	} else {
-
-		count, err := g.DB().Model("bm_contacts").
-			Where("email", email).
-			Where("group_id", group.Id).
-			Where("active", 0).
-			Count()
-		if err != nil {
-			return contact, fmt.Errorf("failed to check unsubscribe: %w", err)
-		}
-		if count > 0 {
-			return contact, fmt.Errorf("the recipient has unsubscribed from the current group and cannot send")
-		}
-	}
-
-	contactData := g.Map{
-		"email":       email,
-		"group_id":    group.Id,
-		"active":      1,
-		"status":      1,
-		"create_time": now,
-	}
-	contactResult, err := g.DB().Model("bm_contacts").
-		Data(contactData).
-		OnConflict("email,group_id").
-		Save()
-	if err != nil {
-		return contact, err
-	}
-
-	contactId, _ := contactResult.LastInsertId()
-	contact.Id = int(contactId)
-	contact.Email = email
-	contact.GroupId = group.Id
-	contact.Active = 1
-	contact.Status = 1
-	contact.CreateTime = now
-
-	return contact, nil
+	return *found, nil
 }
 
 //// process mail content and subject

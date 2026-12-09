@@ -18,8 +18,12 @@ import (
 
 const (
 	StatusPending = 0
-	StatusSuccess = 2
-	StatusFailed  = 3
+	// StatusProcessing is claimed atomically before the SMTP attempt. A stale
+	// row must be reconciled manually; automatically returning it to pending
+	// could duplicate a message accepted by the SMTP server before a crash.
+	StatusProcessing = 1
+	StatusSuccess    = 2
+	StatusFailed     = 3
 
 	BatchSize    = 1000 // Number of items to process per batch
 	WorkerCount  = 20   // Number of worker goroutines
@@ -32,6 +36,7 @@ const (
 type ApiMailLog struct {
 	Id        int64
 	ApiId     int
+	GroupId   int
 	Recipient string
 	Addresser string
 	MessageId string
@@ -106,7 +111,6 @@ func (p *WorkerPool) processMail(ctx context.Context, log ApiMailLog) {
 			updateLogStatus(ctx, log.Id, StatusFailed, fmt.Sprintf("Failed to get API template: %v", err))
 			return
 		}
-		p.cache.ApiTemplates[log.ApiId] = apiTemplate
 	}
 
 	emailTemplate, ok := p.cache.EmailTemplates[apiTemplate.TemplateId]
@@ -119,27 +123,19 @@ func (p *WorkerPool) processMail(ctx context.Context, log ApiMailLog) {
 			updateLogStatus(ctx, log.Id, StatusFailed, fmt.Sprintf("Failed to get email template: %v", err))
 			return
 		}
-		p.cache.EmailTemplates[apiTemplate.TemplateId] = emailTemplate
 	}
 
-	contact, ok := p.cache.Contacts[log.Recipient]
-	if !ok {
-		err := g.DB().Model("bm_contacts").
-			Where("email", log.Recipient).
-			Ctx(ctx).
-			Scan(&contact)
-		if err != nil {
-			updateLogStatus(ctx, log.Id, StatusFailed, fmt.Sprintf("Failed to get contact info: %v", err))
-			return
-		}
-		p.cache.Contacts[log.Recipient] = contact
+	contact, err := loadAllowedApiRecipient(ctx, log)
+	if err != nil {
+		updateLogStatus(ctx, log.Id, StatusFailed, err.Error())
+		return
 	}
 
 	// Process email content and subject
 	content, subject := processMailContentAndSubject(ctx, emailTemplate.Content, apiTemplate.Subject, &apiTemplate, contact, log)
 
 	// Send email
-	err := sendApiMail(ctx, &apiTemplate, subject, content, log)
+	err = sendApiMail(ctx, &apiTemplate, subject, content, log)
 	if err != nil {
 		updateLogStatus(ctx, log.Id, StatusFailed, fmt.Sprintf("Failed to send email: %v", err))
 		return
@@ -215,6 +211,36 @@ func ProcessApiMailQueue(ctx context.Context) {
 			break
 		}
 
+		// Redis's current SetEX lock is not an atomic lock acquisition. Claim
+		// each row with a compare-and-set so concurrent replicas cannot send the
+		// same queued message. A claim is intentionally not auto-retried after a
+		// crash because SMTP delivery may already have happened.
+		claimedLogs := make([]ApiMailLog, 0, len(mailLogs))
+		batchLastMaxId := mailLogs[len(mailLogs)-1].Id
+		batchMayHaveMore := len(mailLogs) == BatchSize
+		for _, log := range mailLogs {
+			result, claimErr := g.DB().Model("api_mail_logs").Ctx(ctx).
+				Where("id", log.Id).Where("status", StatusPending).
+				Update(g.Map{"status": StatusProcessing, "send_time": time.Now().Unix()})
+			if claimErr != nil {
+				g.Log().Errorf(ctx, "Failed to claim API mail log %d: %v", log.Id, claimErr)
+				continue
+			}
+			claimed, rowsErr := result.RowsAffected()
+			if rowsErr != nil {
+				g.Log().Errorf(ctx, "Failed to verify API mail log claim %d: %v", log.Id, rowsErr)
+				continue
+			}
+			if claimed == 1 {
+				claimedLogs = append(claimedLogs, log)
+			}
+		}
+		mailLogs = claimedLogs
+		if len(mailLogs) == 0 {
+			lastMaxId = batchLastMaxId
+			continue
+		}
+
 		// Group by sender
 		addresserMap := make(map[string][]ApiMailLog)
 		for _, log := range mailLogs {
@@ -274,7 +300,6 @@ func ProcessApiMailQueue(ctx context.Context) {
 									updateLogStatus(ctx, log.Id, StatusFailed, "Failed to get API template: "+err.Error())
 									continue
 								}
-								cache.ApiTemplates[log.ApiId] = apiTemplate
 							}
 							emailTemplate, ok := cache.EmailTemplates[apiTemplate.TemplateId]
 							if !ok {
@@ -283,19 +308,14 @@ func ProcessApiMailQueue(ctx context.Context) {
 									updateLogStatus(ctx, log.Id, StatusFailed, "Failed to get email template: "+err.Error())
 									continue
 								}
-								cache.EmailTemplates[apiTemplate.TemplateId] = emailTemplate
 							}
-							contact, ok := cache.Contacts[log.Recipient]
-							if !ok {
-								err := g.DB().Model("bm_contacts").Where("email", log.Recipient).Ctx(ctx).Scan(&contact)
-								if err != nil {
-									updateLogStatus(ctx, log.Id, StatusFailed, "Failed to get contact info: "+err.Error())
-									continue
-								}
-								cache.Contacts[log.Recipient] = contact
+							contact, err := loadAllowedApiRecipient(ctx, log)
+							if err != nil {
+								updateLogStatus(ctx, log.Id, StatusFailed, err.Error())
+								continue
 							}
 							content, subject := processMailContentAndSubject(ctx, emailTemplate.Content, apiTemplate.Subject, &apiTemplate, contact, log)
-							err := sendApiMailWithSender(ctx, &apiTemplate, subject, content, log, sender)
+							err = sendApiMailWithSender(ctx, &apiTemplate, subject, content, log, sender)
 							if err != nil {
 								updateLogStatus(ctx, log.Id, StatusFailed, "Failed to send email: "+err.Error())
 								continue
@@ -318,10 +338,10 @@ func ProcessApiMailQueue(ctx context.Context) {
 
 		// lastMaxId = mailLogs[len(mailLogs)-1].Id
 		if len(mailLogs) > 0 {
-			lastMaxId = mailLogs[len(mailLogs)-1].Id
+			lastMaxId = batchLastMaxId
 		}
 		// offset += len(mailLogs)
-		if len(mailLogs) < BatchSize {
+		if !batchMayHaveMore {
 			break
 		}
 	}
@@ -348,6 +368,10 @@ func sendApiMailWithSender(ctx context.Context, apiTemplate *entity.ApiTemplates
 		message.SetRealName(apiTemplate.FullName)
 	}
 
+	// Check again after rendering: a recipient may have opted out while queued.
+	if _, err := loadAllowedApiRecipient(ctx, log); err != nil {
+		return err
+	}
 	if err := sender.Send(message, []string{log.Recipient}); err != nil {
 		return err
 	}
@@ -357,10 +381,8 @@ func sendApiMailWithSender(ctx context.Context, apiTemplate *entity.ApiTemplates
 func preloadData(ctx context.Context, logs []ApiMailLog) (*CacheData, error) {
 	// Collect all necessary IDs
 	apiIds := make([]int, 0, len(logs))
-	recipientEmails := make([]string, 0, len(logs))
 	for _, log := range logs {
 		apiIds = append(apiIds, log.ApiId)
-		recipientEmails = append(recipientEmails, log.Recipient)
 	}
 	// Batch query API templates
 	var apiTemplates []entity.ApiTemplates
@@ -385,15 +407,6 @@ func preloadData(ctx context.Context, logs []ApiMailLog) (*CacheData, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load email templates: %v", err)
 	}
-	// Batch query contacts
-	var contacts []entity.Contact
-	err = g.DB().Model("bm_contacts").
-		WhereIn("email", recipientEmails).
-		Ctx(ctx).
-		Scan(&contacts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load contacts: %v", err)
-	}
 	// Build cache
 	cache := &CacheData{
 		ApiTemplates:   make(map[int]entity.ApiTemplates),
@@ -407,11 +420,31 @@ func preloadData(ctx context.Context, logs []ApiMailLog) (*CacheData, error) {
 	for _, t := range emailTemplates {
 		cache.EmailTemplates[t.Id] = t
 	}
-	for _, c := range contacts {
-		cache.Contacts[c.Email] = c
-	}
-
 	return cache, nil
+}
+
+// The group is captured at enqueue time. A missing group is a legacy or
+// malformed job; it must be reconciled rather than guessed from an email.
+func loadAllowedApiRecipient(ctx context.Context, log ApiMailLog) (entity.Contact, error) {
+	var contact entity.Contact
+	if log.GroupId <= 0 || strings.TrimSpace(log.Recipient) == "" {
+		return contact, fmt.Errorf("recipient group unavailable; job requires reconciliation")
+	}
+	err := g.DB().Model("bm_contacts").Ctx(ctx).
+		Where("email", log.Recipient).Where("group_id", log.GroupId).Scan(&contact)
+	if err != nil {
+		return entity.Contact{}, fmt.Errorf("could not verify recipient subscription")
+	}
+	if !apiRecipientAllowed(contact, log) {
+		return entity.Contact{}, fmt.Errorf("recipient is not subscribed to the recorded group")
+	}
+	return contact, nil
+}
+
+func apiRecipientAllowed(contact entity.Contact, log ApiMailLog) bool {
+	return log.GroupId > 0 && strings.TrimSpace(log.Recipient) != "" &&
+		contact.Id > 0 && contact.GroupId == log.GroupId &&
+		contact.Email == log.Recipient && contact.Active == 1
 }
 
 // send email
@@ -446,6 +479,9 @@ func sendApiMail(ctx context.Context, apiTemplate *entity.ApiTemplates, subject 
 	}
 	// send email
 
+	if _, err := loadAllowedApiRecipient(ctx, log); err != nil {
+		return err
+	}
 	err = sender.Send(message, []string{log.Recipient})
 	if err != nil {
 		errorMessage := public.LangCtx(ctx, "Failed to send email: {}", err.Error())

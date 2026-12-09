@@ -150,6 +150,7 @@ func init() {
 			`CREATE TABLE IF NOT EXISTS api_mail_logs (
                 id SERIAL PRIMARY KEY,
                 api_id INTEGER NOT NULL,
+                group_id INTEGER,
                 recipient VARCHAR(320) NOT NULL,
                 message_id TEXT NOT NULL,
                 addresser VARCHAR(320) NOT NULL,
@@ -219,6 +220,11 @@ func init() {
 		_ = AddColumnIfNotExists("bm_contacts", "last_active_at", "INTEGER", "0", true)
 
 		//  api_mail_logs
+		// NULL deliberately marks pre-upgrade jobs whose original group is unknown.
+		// Such jobs are not sent until explicitly reconciled.
+		if err := AddColumnIfNotExists("api_mail_logs", "group_id", "INTEGER", "", false); err != nil {
+			return
+		}
 		_ = AddColumnIfNotExists("api_mail_logs", "status", "SMALLINT", "0", true)
 		_ = AddColumnIfNotExists("api_mail_logs", "error_message", "TEXT", "''", false)
 		_ = AddColumnIfNotExists("api_mail_logs", "create_time", "INTEGER", "EXTRACT(EPOCH FROM NOW())", true)

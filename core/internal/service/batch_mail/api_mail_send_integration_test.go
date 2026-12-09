@@ -21,6 +21,7 @@ func TestApiMailSendConstants(t *testing.T) {
 		want interface{}
 	}{
 		{"StatusPending", StatusPending, 0},
+		{"StatusProcessing", StatusProcessing, 1},
 		{"StatusSuccess", StatusSuccess, 2},
 		{"StatusFailed", StatusFailed, 3},
 		{"BatchSize", BatchSize, 1000},
@@ -164,6 +165,26 @@ func TestApiMailLog_Structure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.NotEmpty(t, tt.log.Recipient)
 			assert.NotEmpty(t, tt.log.Addresser)
+		})
+	}
+}
+
+func TestApiRecipientMustRemainSubscribedToItsRecordedGroup(t *testing.T) {
+	log := ApiMailLog{GroupId: 12, Recipient: "lead@example.com"}
+	tests := []struct {
+		name    string
+		contact entity.Contact
+		want    bool
+	}{
+		{"active contact in exact group", entity.Contact{Id: 1, GroupId: 12, Email: "lead@example.com", Active: 1}, true},
+		{"unsubscribed contact", entity.Contact{Id: 1, GroupId: 12, Email: "lead@example.com", Active: 0}, false},
+		{"same email in another group", entity.Contact{Id: 2, GroupId: 13, Email: "lead@example.com", Active: 1}, false},
+		{"missing recipient group", entity.Contact{Id: 1, Email: "lead@example.com", Active: 1}, false},
+		{"missing contact row", entity.Contact{GroupId: 12, Email: "lead@example.com", Active: 1}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, apiRecipientAllowed(tt.contact, log))
 		})
 	}
 }
@@ -326,9 +347,9 @@ func TestAddresserGrouping(t *testing.T) {
 
 func TestBatchSplitting(t *testing.T) {
 	tests := []struct {
-		name       string
-		totalItems int
-		workers    int
+		name        string
+		totalItems  int
+		workers     int
 		wantBatches int
 	}{
 		{"10 items / 5 workers", 10, 5, 5},
