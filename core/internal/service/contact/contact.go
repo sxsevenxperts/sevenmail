@@ -546,40 +546,21 @@ func GfMd5Short() string {
 
 // AddContactToGroup adds a contact to a specified group if it doesn't already exist.
 func AddContactToGroup(ctx context.Context, email string, groupId int) (*entity.Contact, error) {
-	// Check if the contact already exists in the group
-	var existingContact entity.Contact
-	err := g.DB().Model("bm_contacts").Ctx(ctx).Where("email", email).Where("group_id", groupId).Scan(&existingContact)
-	if err != nil && err != sql.ErrNoRows {
-		g.Log().Errorf(ctx, "Failed to check for existing contact %s in group %d: %v", email, groupId, err)
-		return nil, err
+	if groupId <= 0 || strings.TrimSpace(email) == "" {
+		return nil, fmt.Errorf("invalid recipient or group")
 	}
-
-	// If contact already exists, return it
-	if existingContact.Id > 0 {
-		return &existingContact, nil
-	}
-
-	// If contact does not exist, create a new one
-	newContact := &entity.Contact{
-		Email:      email,
-		GroupId:    groupId,
-		Active:     1,
-		Status:     1,
-		CreateTime: int(time.Now().Unix()),
-	}
-
-	result, err := g.DB().Model("bm_contacts").Ctx(ctx).Data(newContact).FieldsEx("id").Insert()
+	// Do not update existing rows: a concurrent unsubscribe must not be undone.
+	_, err := g.DB().Exec(ctx, `INSERT INTO bm_contacts(email, group_id, active, status, create_time)
+		VALUES (?, ?, 1, 1, ?) ON CONFLICT (group_id, email) DO NOTHING`, email, groupId, int(time.Now().Unix()))
 	if err != nil {
-		g.Log().Errorf(ctx, "Failed to insert new contact %s into group %d: %v", email, groupId, err)
 		return nil, err
 	}
-
-	newId, err := result.LastInsertId()
-	if err != nil {
-		g.Log().Errorf(ctx, "Failed to get last insert ID for contact %s: %v", email, err)
+	var existing entity.Contact
+	if err := g.DB().Model("bm_contacts").Ctx(ctx).Where("email", email).Where("group_id", groupId).Scan(&existing); err != nil {
 		return nil, err
 	}
-	newContact.Id = int(newId)
-
-	return newContact, nil
+	if existing.Id == 0 || existing.Active != 1 {
+		return nil, fmt.Errorf("recipient is not subscribed to the group")
+	}
+	return &existing, nil
 }
